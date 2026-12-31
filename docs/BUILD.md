@@ -17,7 +17,7 @@ The installation uses a separate Wine directory and prefix, leaving existing Win
 | Wine | 11.23 |
 | Engine DJ | 5.4.0 |
 | USB filesystem | exFAT |
-| DJ hardware | Denon DJ deck |
+| DJ hardware | Denon Prime 4 G2 |
 | USB export | Verified working |
 
 ## Wine Source
