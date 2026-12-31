@@ -13,6 +13,34 @@ This project documents a tested configuration for running Engine DJ on Linux, in
 - USB filesystem tested: **exFAT**
 - USB export: **Working with the supplied launcher**
 
+## Downloads
+
+### Wine 11.23
+
+This project is based on the official Wine 11.23 source code.
+
+- Wine 11.23 source: <https://dl.winehq.org/wine/source/11.x/wine-11.23.tar.xz>
+- WineHQ website: <https://www.winehq.org/>
+
+### Engine DJ 5.4.0
+
+This project has been tested specifically with Engine DJ 5.4.0.
+
+- Engine DJ 5.4.0 Windows installer: <https://public.inmusiccdn.com/Engine/5.4.0/RELEASE/dfc200413d8b1d63/Engine_DJ_5.4.0_37ba517494_Setup.exe>
+- Official Engine DJ website: <https://enginedj.com/downloads>
+
+**Important:** Compatibility with Engine DJ versions newer than 5.4.0 has not been verified.
+
+## Build Instructions
+
+Ready to build your own Engine DJ Wine environment?
+
+Follow the complete step-by-step guide:
+
+**[Building Custom Wine 11.23 for Engine DJ 5.4.0](docs/BUILD.md)**
+
+The guide covers source preparation, all six patches, configuration, compilation, installation, Wine prefix creation, Engine DJ installation and USB export setup.
+
 ## Installation layout
 
 The installation uses a dedicated directory in the user's home directory:
