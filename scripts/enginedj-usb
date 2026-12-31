@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$HOME/wine-enginedj-5.4.0"
+PREFIX="$ROOT/prefix"
+DOSDEV="$PREFIX/dosdevices"
+WINE="$ROOT/wine/bin/wine"
+ENGINE="$PREFIX/drive_c/Program Files/Engine DJ/Engine DJ.exe"
+
+declare -a DEVICES=()
+declare -a MOUNTS=()
+declare -a LABELS=()
+declare -a UUIDS=()
+
+echo "================================"
+echo "       Engine DJ"
+echo "================================"
+
+if [[ ! -x "$WINE" ]]; then
+    echo "ERROR: Custom Wine executable not found:"
+    echo "$WINE"
+    exit 1
+fi
+
+if [[ ! -f "$ENGINE" ]]; then
+    echo "ERROR: Engine DJ executable not found:"
+    echo "$ENGINE"
+    exit 1
+fi
+
+mkdir -p "$DOSDEV"
+
+while read -r device mountpoint; do
+    [[ -b "$device" ]] || continue
+
+    parent=$(lsblk -no PKNAME "$device" | head -n1)
+    [[ -n "$parent" ]] || continue
+
+    transport=$(lsblk -dnro TRAN "/dev/$parent" | xargs)
+    [[ "$transport" == "usb" ]] || continue
+
+    label=$(lsblk -no LABEL "$device" | xargs)
+    uuid=$(lsblk -no UUID "$device" | xargs)
+
+    [[ -n "$label" ]] || label="Unlabelled"
+    [[ -n "$uuid" ]] || continue
+
+    DEVICES+=("$device")
+    MOUNTS+=("$mountpoint")
+    LABELS+=("$label")
+    UUIDS+=("$uuid")
+
+done < <(findmnt -rn -t exfat -o SOURCE,TARGET)
+
+if [[ ${#DEVICES[@]} -eq 0 ]]; then
+    echo
+    echo "No mounted exFAT USB found."
+    echo "Starting Engine DJ without USB..."
+
+    rm -f "$DOSDEV/d:" "$DOSDEV/d::"
+
+else
+    if [[ ${#DEVICES[@]} -eq 1 ]]; then
+        selected=0
+    else
+        echo "Multiple mounted exFAT USB drives found:"
+        for i in "${!DEVICES[@]}"; do
+            echo "$((i+1))) ${LABELS[$i]} — ${DEVICES[$i]} — ${MOUNTS[$i]}"
+        done
+
+        read -rp "Select your DJ USB number: " choice
+        [[ "$choice" =~ ^[0-9]+$ ]] || exit 1
+        (( choice >= 1 && choice <= ${#DEVICES[@]} )) || exit 1
+        selected=$((choice-1))
+    fi
+
+    DEVICE="${DEVICES[$selected]}"
+    MOUNT="${MOUNTS[$selected]}"
+    UUID="${UUIDS[$selected]}"
+
+    echo
+    echo "Selected USB: ${LABELS[$selected]}"
+    echo "Device: $DEVICE"
+    echo "Mount: $MOUNT"
+    echo "UUID: $UUID"
+
+    sudo setfacl -m "u:$(id -un):r" "$DEVICE"
+
+    # Keep only the standard C: and Z: mappings,
+    # then create the USB mappings.
+    for link in "$DOSDEV"/*; do
+        [[ -L "$link" ]] || continue
+        name=$(basename "$link")
+
+        case "$name" in
+            c:|z:) ;;
+            *) rm -f -- "$link" ;;
+        esac
+    done
+
+    ln -sfn "$MOUNT" "$DOSDEV/d:"
+    ln -sfn "/dev/disk/by-uuid/$UUID" "$DOSDEV/d::"
+
+    echo
+    echo "USB mappings:"
+    ls -l "$DOSDEV/d:" "$DOSDEV/d::"
+fi
+
+env WINEPREFIX="$PREFIX" "$WINE" reg add \
+    "HKLM\Software\Wine\Drives" \
+    /v "D:" /t REG_SZ /d "floppy" /f >/dev/null
+
+echo
+echo "Launching Engine DJ..."
+exec env WINEPREFIX="$PREFIX" "$WINE" "$ENGINE"

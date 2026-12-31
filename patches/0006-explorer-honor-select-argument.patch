@@ -1,0 +1,101 @@
+diff --git a/dlls/comctl32/listview.c b/dlls/comctl32/listview.c
+index f91e63f1f5b..2f1312858e4 100644
+--- a/dlls/comctl32/listview.c
++++ b/dlls/comctl32/listview.c
+@@ -1093,20 +1093,15 @@ static void prepaint_setup (const LISTVIEW_INFO *infoPtr, HDC hdc, const NMLVCUS
+     textcolor = cd->clrText;
+ 
+     /* apparently, for selected items, we have to override the returned values */
+-    if (!SubItem)
++    if (!SubItem || (infoPtr->dwLvExStyle & LVS_EX_FULLROWSELECT))
+     {
+         if (cd->nmcd.uItemState & CDIS_SELECTED)
+         {
+-            if (infoPtr->bFocus)
++            if (infoPtr->bFocus || (infoPtr->dwStyle & LVS_SHOWSELALWAYS))
+             {
+                 backcolor = comctl32_color.clrHighlight;
+                 textcolor = comctl32_color.clrHighlightText;
+             }
+-            else if (infoPtr->dwStyle & LVS_SHOWSELALWAYS)
+-            {
+-                backcolor = comctl32_color.clr3dFace;
+-                textcolor = comctl32_color.clrBtnText;
+-            }
+         }
+     }
+ 
+diff --git a/dlls/shell32/shlview.c b/dlls/shell32/shlview.c
+index b1524b1f29f..ac6046a6102 100644
+--- a/dlls/shell32/shlview.c
++++ b/dlls/shell32/shlview.c
+@@ -382,6 +382,10 @@ static BOOL ShellView_CreateList (IShellViewImpl * This)
+ 	if(!This->hWndList)
+ 	  return FALSE;
+ 
++        if (This->FolderSettings.fFlags & FWF_FULLROWSELECT)
++          SendMessageW(This->hWndList, LVM_SETEXTENDEDLISTVIEWSTYLE,
++                       LVS_EX_FULLROWSELECT, LVS_EX_FULLROWSELECT);
++
+         This->ListViewSortInfo.bIsAscending = TRUE;
+         This->ListViewSortInfo.nHeaderID = -1;
+         This->ListViewSortInfo.nLastHeaderID = -1;
+@@ -2895,6 +2899,12 @@ static HRESULT WINAPI FolderView_SelectItem(IFolderView2 *iface, int item, DWORD
+ 
+     SendMessageW(This->hWndList, LVM_SETITEMSTATE, item, (LPARAM)&lvItem);
+ 
++    if (flags & SVSI_FOCUSED)
++    {
++        SendMessageW(This->hWndList, LVM_SETSELECTIONMARK, 0, item);
++        SetFocus(This->hWndList);
++    }
++
+     if ((flags & SVSI_EDIT) == SVSI_EDIT)
+         SendMessageW(This->hWndList, LVM_EDITLABELW, item, 0);
+ 
+diff --git a/programs/explorer/explorer.c b/programs/explorer/explorer.c
+index 185414417c9..9660a705893 100644
+--- a/programs/explorer/explorer.c
++++ b/programs/explorer/explorer.c
+@@ -470,7 +470,7 @@ static void make_explorer_window(parameters_struct *params)
+     }
+ 
+     fs.ViewMode = FVM_DETAILS;
+-    fs.fFlags = FWF_AUTOARRANGE;
++    fs.fFlags = FWF_AUTOARRANGE | FWF_FULLROWSELECT;
+ 
+     SetRect(&rect, 0, 0, default_width, default_height);
+     IExplorerBrowser_Initialize(info->browser,info->main_window,&rect,&fs);
+@@ -683,6 +683,7 @@ static BOOL handle_copydata(const explorer_info *info, const COPYDATASTRUCT *cds
+     sv_flags = flags & OFASI_EDIT ? SVSI_EDIT : SVSI_SELECT;
+ 
+     IExplorerBrowser_GetCurrentView(info->browser, &IID_IShellView, (void **)&sv);
++    IShellView_UIActivate(sv, SVUIA_ACTIVATE_FOCUS);
+     for (i = 0; i < count; ++i)
+     {
+         child = (const ITEMIDLIST *)ptr;
+@@ -930,6 +931,24 @@ int WINAPI wWinMain(HINSTANCE hinstance,
+         ERR( "Could not initialize COM\n" );
+         ExitProcess(EXIT_FAILURE);
+     }
++
++    if (parameters.selection[0])
++    {
++        LPITEMIDLIST pidl;
++
++        pidl = ILCreateFromPathW(parameters.selection);
++        if (pidl)
++        {
++            hres = SHOpenFolderAndSelectItems(pidl, 0, NULL, 0);
++            ILFree(pidl);
++            if (SUCCEEDED(hres))
++                ExitProcess(EXIT_SUCCESS);
++            WARN("Failed to open and select %s: %#lx\n", debugstr_w(parameters.selection), hres);
++        }
++        else
++            WARN("Failed to create PIDL for %s.\n", debugstr_w(parameters.selection));
++    }
++
+     if(parameters.root[0] && !PathIsDirectoryW(parameters.root))
+         if(ShellExecuteW(NULL,NULL,parameters.root,NULL,NULL,SW_SHOWDEFAULT) > (HINSTANCE)32)
+             ExitProcess(EXIT_SUCCESS);

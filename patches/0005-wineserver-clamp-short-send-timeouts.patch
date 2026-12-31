@@ -1,0 +1,19 @@
+diff --git a/server/sock.c b/server/sock.c
+index fdc26bc2276..6893437cc09 100644
+--- a/server/sock.c
++++ b/server/sock.c
+@@ -3465,6 +3465,14 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+         }
+         sndtimeo = *(DWORD *)get_req_data();
+ 
++        /* Engine DJ's HTTP export server sets a 5s send timeout on PRIME GO
++         * download sockets.  Over Wine's overlapped socket path that can turn
++         * a slow-but-progressing large track transfer into STATUS_IO_TIMEOUT,
++         * after which Engine closes the connection and the device restarts the
++         * download from byte zero.  Accept the option but clamp it upward so
++         * active large sends are not aborted by short timeouts. */
++        if (sndtimeo && sndtimeo < 60000) sndtimeo = 60000;
++
+         sock->sndtimeo = sndtimeo;
+         return;
+     }

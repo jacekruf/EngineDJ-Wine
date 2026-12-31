@@ -1,0 +1,227 @@
+diff --git a/dlls/mmdevapi/devenum.c b/dlls/mmdevapi/devenum.c
+index 11d20f29957..1e200e81dfb 100644
+--- a/dlls/mmdevapi/devenum.c
++++ b/dlls/mmdevapi/devenum.c
+@@ -89,11 +89,13 @@ static const IPropertyBagVtbl PB_Vtbl;
+ typedef struct IConnectorImpl {
+     IConnector IConnector_iface;
+     LONG ref;
++    IMMDevice *device;
+ } IConnectorImpl;
+ 
+ typedef struct IDeviceTopologyImpl {
+     IDeviceTopology IDeviceTopology_iface;
+     LONG ref;
++    IMMDevice *device;
+ } IDeviceTopologyImpl;
+ 
+ static HRESULT MMDevPropStore_Create(MMDevice *This, DWORD access, IPropertyStore **ppv);
+@@ -211,6 +213,41 @@ BOOL get_device_name_from_guid( const GUID *guid, char **name, EDataFlow *flow )
+     return FALSE;
+ }
+ 
++static void guid_from_name( const char *name, EDataFlow flow, GUID *guid )
++{
++    /* RFC 4122 version 5-style deterministic GUID from device name + flow direction.
++     * Uses SipHash-like mixing to produce 128 bits from the input. */
++    UINT64 h0 = 0x736f6d6570736575ULL; /* "somepseu" */
++    UINT64 h1 = 0x646f72616e646f6dULL; /* "dorandom" */
++    const unsigned char *p = (const unsigned char *)name;
++    BYTE *b = (BYTE *)guid;
++    int i;
++
++    h0 ^= (UINT64)flow;
++    while (*p)
++    {
++        h0 += *p++;
++        h0 *= 0x9e3779b97f4a7c15ULL;
++        h0 ^= h0 >> 27;
++        h1 ^= h0;
++        h1 *= 0xbf58476d1ce4e5b9ULL;
++        h1 ^= h1 >> 31;
++    }
++    h0 += h1;
++    h0 *= 0x94d049bb133111ebULL;
++    h0 ^= h0 >> 32;
++    h1 ^= h0;
++    h1 *= 0x94d049bb133111ebULL;
++    h1 ^= h1 >> 32;
++
++    for (i = 0; i < 8; i++) b[i] = (BYTE)(h0 >> (i * 8));
++    for (i = 0; i < 8; i++) b[8 + i] = (BYTE)(h1 >> (i * 8));
++
++    /* Set version 5 (name-based SHA-1) and variant 1 (RFC 4122) bits */
++    b[6] = (b[6] & 0x0f) | 0x50;
++    b[8] = (b[8] & 0x3f) | 0x80;
++}
++
+ static void get_device_guid( EDataFlow flow, const char *dev_name, GUID *guid )
+ {
+     WCHAR name[512];
+@@ -232,7 +269,7 @@ static void get_device_guid( EDataFlow flow, const char *dev_name, GUID *guid )
+     status = RegQueryValueExW( key, L"guid", 0, &type, (BYTE *)guid, &size );
+     if (status != ERROR_SUCCESS || type != REG_BINARY || size != sizeof(*guid))
+     {
+-        CoCreateGuid( guid );
++        guid_from_name( dev_name, flow, guid );
+         RegSetValueExW( key, L"guid", 0, REG_BINARY, (BYTE *)guid, sizeof(*guid) );
+     }
+     RegCloseKey( key );
+@@ -1770,7 +1807,11 @@ static ULONG WINAPI Connector_Release(IConnector *iface)
+     TRACE("(%p) new ref %lu\n", This, ref);
+ 
+     if (!ref)
++    {
++        if (This->device)
++            IMMDevice_Release(This->device);
+         HeapFree(GetProcessHeap(), 0, This);
++    }
+ 
+     return ref;
+ }
+@@ -1808,11 +1849,14 @@ static HRESULT WINAPI Connector_Disconnect(
+ }
+ 
+ static HRESULT WINAPI Connector_IsConnected(
+-    IConnector *This,
++    IConnector *iface,
+     BOOL *pbConnected)
+ {
+-    FIXME("(%p) - stub\n", This);
+-    return E_NOTIMPL;
++    TRACE("(%p)->(%p)\n", iface, pbConnected);
++    if (!pbConnected)
++        return E_POINTER;
++    *pbConnected = TRUE;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI Connector_GetConnectedTo(
+@@ -1824,19 +1868,37 @@ static HRESULT WINAPI Connector_GetConnectedTo(
+ }
+ 
+ static HRESULT WINAPI Connector_GetConnectorIdConnectedTo(
+-    IConnector *This,
++    IConnector *iface,
+     LPWSTR *ppwstrConnectorId)
+ {
+-    FIXME("(%p) - stub\n", This);
+-    return E_NOTIMPL;
++    LPWSTR str;
++
++    TRACE("(%p)->(%p)\n", iface, ppwstrConnectorId);
++    if (!ppwstrConnectorId)
++        return E_POINTER;
++
++    str = CoTaskMemAlloc(2 * sizeof(WCHAR));
++    if (!str)
++        return E_OUTOFMEMORY;
++    str[0] = '0';
++    str[1] = 0;
++    *ppwstrConnectorId = str;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI Connector_GetDeviceIdConnectedTo(
+-    IConnector *This,
++    IConnector *iface,
+     LPWSTR *ppwstrDeviceId)
+ {
+-    FIXME("(%p) - stub\n", This);
+-    return E_NOTIMPL;
++    IConnectorImpl *This = impl_from_IConnector(iface);
++
++    TRACE("(%p)->(%p)\n", This, ppwstrDeviceId);
++    if (!ppwstrDeviceId)
++        return E_POINTER;
++    if (!This->device)
++        return E_NOTIMPL;
++
++    return IMMDevice_GetId(This->device, ppwstrDeviceId);
+ }
+ 
+ static const IConnectorVtbl Connector_Vtbl =
+@@ -1854,7 +1916,7 @@ static const IConnectorVtbl Connector_Vtbl =
+     Connector_GetDeviceIdConnectedTo,
+ };
+ 
+-HRESULT Connector_Create(IConnector **ppv)
++static HRESULT Connector_Create(IMMDevice *device, IConnector **ppv)
+ {
+     IConnectorImpl *This;
+ 
+@@ -1864,6 +1926,9 @@ HRESULT Connector_Create(IConnector **ppv)
+ 
+     This->IConnector_iface.lpVtbl = &Connector_Vtbl;
+     This->ref = 1;
++    This->device = device;
++    if (device)
++        IMMDevice_AddRef(device);
+ 
+     *ppv = &This->IConnector_iface;
+ 
+@@ -1906,7 +1971,11 @@ static ULONG WINAPI DT_Release(IDeviceTopology *iface)
+     TRACE("(%p) new ref %lu\n", This, ref);
+ 
+     if (!ref)
++    {
++        if (This->device)
++            IMMDevice_Release(This->device);
+         HeapFree(GetProcessHeap(), 0, This);
++    }
+ 
+     return ref;
+ }
+@@ -1923,16 +1992,15 @@ static HRESULT WINAPI DT_GetConnectorCount(IDeviceTopology *This,
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI DT_GetConnector(IDeviceTopology *This,
++static HRESULT WINAPI DT_GetConnector(IDeviceTopology *iface,
+                                       UINT nIndex,
+                                       IConnector **ppConnector)
+ {
+-    FIXME("(%p)->(%u, %p) - partial stub\n", This, nIndex, ppConnector);
++    IDeviceTopologyImpl *This = impl_from_IDeviceTopology(iface);
++    TRACE("(%p)->(%u, %p)\n", This, nIndex, ppConnector);
+ 
+     if (nIndex == 0)
+-    {
+-        return Connector_Create(ppConnector);
+-    }
++        return Connector_Create(This->device, ppConnector);
+ 
+     return E_INVALIDARG;
+ }
+@@ -1960,11 +2028,18 @@ static HRESULT WINAPI DT_GetPartById(IDeviceTopology *This,
+     return E_NOTIMPL;
+ }
+ 
+-static HRESULT WINAPI DT_GetDeviceId(IDeviceTopology *This,
++static HRESULT WINAPI DT_GetDeviceId(IDeviceTopology *iface,
+                                      LPWSTR *ppwstrDeviceId)
+ {
+-    FIXME("(%p)->(%p) - stub\n", This, ppwstrDeviceId);
+-    return E_NOTIMPL;
++    IDeviceTopologyImpl *This = impl_from_IDeviceTopology(iface);
++    TRACE("(%p)->(%p)\n", This, ppwstrDeviceId);
++
++    if (!ppwstrDeviceId)
++        return E_POINTER;
++    if (!This->device)
++        return E_NOTIMPL;
++
++    return IMMDevice_GetId(This->device, ppwstrDeviceId);
+ }
+ 
+ static HRESULT WINAPI DT_GetSignalPath(IDeviceTopology *This,
+@@ -2002,6 +2077,9 @@ static HRESULT DeviceTopology_Create(IMMDevice *device, IDeviceTopology **ppv)
+ 
+     This->IDeviceTopology_iface.lpVtbl = &DeviceTopology_Vtbl;
+     This->ref = 1;
++    This->device = device;
++    if (device)
++        IMMDevice_AddRef(device);
+ 
+     *ppv = &This->IDeviceTopology_iface;
+ 

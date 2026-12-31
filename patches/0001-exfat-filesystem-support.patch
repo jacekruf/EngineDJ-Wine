@@ -1,0 +1,105 @@
+diff --git a/dlls/mountmgr.sys/device.c b/dlls/mountmgr.sys/device.c
+index f3e160fced3..d18b738a539 100644
+--- a/dlls/mountmgr.sys/device.c
++++ b/dlls/mountmgr.sys/device.c
+@@ -58,7 +58,8 @@ enum fs_type
+     FS_FAT1216,
+     FS_FAT32,
+     FS_ISO9660,
+-    FS_UDF       /* For reference [E] = Ecma-167.pdf, [U] = udf260.pdf */
++    FS_UDF,      /* For reference [E] = Ecma-167.pdf, [U] = udf260.pdf */
++    FS_EXFAT
+ };
+ 
+ struct disk_device
+@@ -272,6 +273,7 @@ static enum fs_type VOLUME_ReadFATSuperblock( HANDLE handle, BYTE *buff )
+                 return FS_FAT1216;
+         }
+     }
++    if (!memcmp(buff + 3, "EXFAT   ", 8)) return FS_EXFAT;
+     return FS_UNKNOWN;
+ }
+ 
+@@ -386,6 +388,7 @@ static void VOLUME_GetSuperblockLabel( struct volume *volume, HANDLE handle, con
+         label_len = 0;
+         break;
+     case FS_UNKNOWN:
++    case FS_EXFAT:
+         get_filesystem_label( volume );
+         return;
+     case FS_FAT1216:
+@@ -521,6 +524,7 @@ static void VOLUME_GetSuperblockSerial( struct volume *volume, HANDLE handle, co
+     case FS_ERROR:
+         break;
+     case FS_UNKNOWN:
++    case FS_EXFAT:
+         get_filesystem_serial( volume );
+         break;
+     case FS_FAT1216:
+@@ -1390,6 +1394,7 @@ static enum mountmgr_fs_type get_mountmgr_fs_type(enum fs_type fs_type)
+     case FS_UDF:     return MOUNTMGR_FS_TYPE_UDF;
+     case FS_FAT1216: return MOUNTMGR_FS_TYPE_FAT;
+     case FS_FAT32:   return MOUNTMGR_FS_TYPE_FAT32;
++    case FS_EXFAT:   return MOUNTMGR_FS_TYPE_EXFAT;
+     default:         return MOUNTMGR_FS_TYPE_NTFS;
+     }
+ }
+@@ -1754,6 +1759,11 @@ static NTSTATUS WINAPI harddisk_query_volume( DEVICE_OBJECT *device, IRP *irp )
+             info->FileSystemAttributes = FILE_CASE_PRESERVED_NAMES; /* FIXME */
+             info->MaximumComponentNameLength = 255;
+             break;
++        case MOUNTMGR_FS_TYPE_EXFAT:
++            fsname = L"exFAT";
++            info->FileSystemAttributes = FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK;
++            info->MaximumComponentNameLength = 255;
++            break;
+         default:
+             fsname = L"NTFS";
+             info->FileSystemAttributes = FILE_CASE_PRESERVED_NAMES | FILE_PERSISTENT_ACLS |
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index b641e4ca336..9c726cca2c7 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -7465,6 +7465,7 @@ NTSTATUS WINAPI NtQueryVolumeInformationFile( HANDLE handle, IO_STATUS_BLOCK *io
+         static const WCHAR ntfsW[] = {'N','T','F','S'};
+         static const WCHAR cdfsW[] = {'C','D','F','S'};
+         static const WCHAR udfW[] = {'U','D','F'};
++        static const WCHAR exfatW[] = {'e','x','F','A','T'};
+ 
+         FILE_FS_ATTRIBUTE_INFORMATION *info = buffer;
+         struct mountmgr_unix_drive drive;
+@@ -7495,6 +7496,9 @@ NTSTATUS WINAPI NtQueryVolumeInformationFile( HANDLE handle, IO_STATUS_BLOCK *io
+                 case 0x4d44:
+                     fs_type = MOUNTMGR_FS_TYPE_FAT32;
+                     break;
++                case 0x2011BAB0:
++                    fs_type = MOUNTMGR_FS_TYPE_EXFAT;
++                    break;
+                 }
+ #elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__) || defined(__OpenBSD__) || defined(__DragonFly__) || defined(__APPLE__)
+                 if (!strcmp( stfs.f_fstypename, "cd9660" ))
+@@ -7535,6 +7539,12 @@ NTSTATUS WINAPI NtQueryVolumeInformationFile( HANDLE handle, IO_STATUS_BLOCK *io
+             info->FileSystemNameLength = min( sizeof(fat32W), length - offsetof( FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName ) );
+             memcpy(info->FileSystemName, fat32W, info->FileSystemNameLength);
+             break;
++        case MOUNTMGR_FS_TYPE_EXFAT:
++            info->FileSystemAttributes = FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK;
++            info->MaximumComponentNameLength = 255;
++            info->FileSystemNameLength = min( sizeof(exfatW), length - offsetof( FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName ) );
++            memcpy(info->FileSystemName, exfatW, info->FileSystemNameLength);
++            break;
+         default:
+             info->FileSystemAttributes = FILE_CASE_PRESERVED_NAMES | FILE_PERSISTENT_ACLS |
+                                          FILE_SUPPORTS_OPEN_BY_FILE_ID;
+diff --git a/include/ddk/mountmgr.h b/include/ddk/mountmgr.h
+index 4eda8565eaf..7c46ae001ef 100644
+--- a/include/ddk/mountmgr.h
++++ b/include/ddk/mountmgr.h
+@@ -63,6 +63,7 @@ enum mountmgr_fs_type
+     MOUNTMGR_FS_TYPE_FAT32,
+     MOUNTMGR_FS_TYPE_ISO9660,
+     MOUNTMGR_FS_TYPE_UDF,
++    MOUNTMGR_FS_TYPE_EXFAT,
+ };
+ 
+ struct mountmgr_unix_drive

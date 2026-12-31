@@ -1,0 +1,552 @@
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -6827,6 +6827,9 @@
+     unsigned int ret;
+     HANDLE handle;
+     BOOLEAN async;
++    /* Per-call start time for the 30 s ABBA-deadlock safety timeout.
++     * Initialised to 0; set on first conflict, reset on success or give-up. */
++    DWORD lock_conflict_start = 0;
+ 
+     if (apc || io_status || key)
+     {
+@@ -6852,6 +6855,80 @@
+         if (ret != STATUS_PENDING)
+         {
+             if (!ret && event) NtSetEvent( event, NULL );
++            /* When dont_wait=TRUE hits a conflict, wait on the conflicting lock's
++             * sync object rather than returning STATUS_FILE_LOCK_CONFLICT to the
++             * caller immediately.  This prevents the rapid-retry livelock that
++             * occurs under Wine's wineserver IPC model: each NtLockFile IPC costs
++             * ~100µs (vs ~1µs on Windows), so SQLite's busy-retry loop exhausts
++             * its budget long before any lock holder can release.
++             *
++             * We wait up to 30 s for the conflicting lock to clear, waking as
++             * soon as it is released.  A 30 s safety timeout breaks any genuine
++             * ABBA deadlock by returning STATUS_FILE_LOCK_CONFLICT to SQLite,
++             * which rolls back its transaction and retries.
++             *
++             * With the wineserver FIFO queue patch, keep the waiter queued until
++             * either the server grants it or the ABBA safety timeout expires.
++             * A small random extension on the safety timeout prevents all
++             * contending SQLite workers from giving up and retrying in lockstep. */
++            if (dont_wait && ret == STATUS_FILE_LOCK_CONFLICT)
++            {
++                unsigned int wait_ret;
++                HANDLE wait_handle;
++                LARGE_INTEGER timeout;
++                NTSTATUS wait_status;
++                DWORD jitter_ms;
++
++                if (!lock_conflict_start)
++                    lock_conflict_start = NtGetTickCount();
++
++                /* 30 s safety net for ABBA deadlocks. */
++                if (NtGetTickCount() - lock_conflict_start >= 30000)
++                {
++                    lock_conflict_start = 0;
++                    /* return conflict below */
++                    goto lock_give_up;
++                }
++
++                SERVER_START_REQ( lock_file )
++                {
++                    req->handle  = wine_server_obj_handle( file );
++                    req->offset  = offset->QuadPart;
++                    req->count   = count->QuadPart;
++                    req->shared  = !exclusive;
++                    req->wait    = 1;
++                    wait_ret = wine_server_call( req );
++                    wait_handle = wine_server_ptr_handle( reply->handle );
++                }
++                SERVER_END_REQ;
++                if (!wait_ret)
++                {
++                    lock_conflict_start = 0;
++                    if (event) NtSetEvent( event, NULL );
++                    return STATUS_SUCCESS;
++                }
++                if (wait_ret == STATUS_PENDING && wait_handle)
++                {
++                    /* Wait on the server queue.  The server signals us the instant the
++                     * conflicting lock is released, so this normally completes in <10 ms.
++                     * The 500 ms safety timeout is a fallback for cases the server-side
++                     * ABBA detection misses; SQLite's own busy handler then backs off and
++                     * retries, keeping the UI responsive. */
++                    jitter_ms = 16 + ((NtGetTickCount() ^ (DWORD)(ULONG_PTR)NtCurrentTeb()) & 0xff);
++                    timeout.QuadPart = -(LONGLONG)(500 + jitter_ms) * 10000;
++                    wait_status = NtWaitForSingleObject( wait_handle, FALSE, &timeout );
++                    NtClose( wait_handle );
++                    if (wait_status == STATUS_SUCCESS)
++                        continue;  /* lock granted — retry to consume the pending grant */
++                    if (wait_status == STATUS_TIMEOUT)
++                    {
++                        lock_conflict_start = 0;
++                        goto lock_give_up;
++                    }
++                }
++                lock_conflict_start = 0;
++            }
++            lock_give_up:
+             return ret;
+         }
+         if (async)
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -142,6 +142,7 @@
+     struct closed_fd    *closed;      /* structure to store the unix fd at destroy time */
+     struct object       *user;        /* object using this file descriptor */
+     struct list          locks;       /* list of locks on this fd */
++    struct list          pending_locks; /* list of pending locks on this fd */
+     client_ptr_t         map_addr;    /* default mapping address for PE files */
+     mem_size_t           map_size;    /* mapping size for PE files */
+     unsigned int         access;      /* file access (FILE_READ_DATA etc.) */
+@@ -211,6 +212,7 @@
+     ino_t               ino;        /* inode number */
+     struct list         open;       /* list of open file descriptors */
+     struct list         locks;      /* list of file locks */
++    struct list         pending_locks; /* list of pending file locks */
+     struct list         closed;     /* list of file descriptors to close at destroy time */
+ };
+ 
+@@ -239,11 +241,35 @@
+     file_pos_t          end;
+     struct process     *process;     /* process owning this lock */
+     struct list         proc_entry;  /* entry in list of locks owned by the process */
++    thread_id_t         thread_id;   /* thread that created this lock */
++    int                 pending_grant; /* lock was granted from the pending queue */
++};
++
++/* pending file lock object */
++
++struct pending_lock
++{
++    struct object       obj;         /* object header */
++    struct object      *sync;        /* sync object for wait/signal */
++    struct fd          *fd;          /* fd requesting this lock */
++    struct list         fd_entry;    /* entry in list of pending locks on a given fd */
++    struct list         inode_entry; /* entry in inode list of pending locks */
++    int                 shared;      /* shared lock? */
++    file_pos_t          start;       /* locked region is interval [start;end) */
++    file_pos_t          end;
++    struct process     *process;     /* process requesting this lock */
++    struct list         proc_entry;  /* entry in list of pending locks owned by the process */
++    thread_id_t         thread_id;   /* thread requesting this lock */
++    int                 granted;     /* pending request has become a real file_lock */
+ };
+ 
+ static void file_lock_dump( struct object *obj, int verbose );
+ static struct object *file_lock_get_sync( struct object *obj );
+ static void file_lock_destroy( struct object *obj );
++static void pending_lock_dump( struct object *obj, int verbose );
++static struct object *pending_lock_get_sync( struct object *obj );
++static int pending_lock_close_handle( struct object *obj, struct process *process, obj_handle_t handle );
++static void pending_lock_destroy( struct object *obj );
+ 
+ static const struct object_ops file_lock_ops =
+ {
+@@ -254,6 +280,16 @@
+     .destroy  = file_lock_destroy,
+ };
+ 
++static const struct object_ops pending_lock_ops =
++{
++    .size         = sizeof(struct pending_lock),
++    .type         = &no_type,
++    .dump         = pending_lock_dump,
++    .get_sync     = pending_lock_get_sync,
++    .close_handle = pending_lock_close_handle,
++    .destroy      = pending_lock_destroy,
++};
++
+ 
+ #define OFF_T_MAX       (~((file_pos_t)1 << (8*sizeof(off_t)-1)))
+ #define FILE_POS_T_MAX  (~(file_pos_t)0)
+@@ -1094,6 +1130,7 @@
+ 
+     assert( list_empty(&inode->open) );
+     assert( list_empty(&inode->locks) );
++    assert( list_empty(&inode->pending_locks) );
+ 
+     list_remove( &inode->entry );
+ 
+@@ -1135,6 +1172,7 @@
+         inode->ino    = ino;
+         list_init( &inode->open );
+         list_init( &inode->locks );
++        list_init( &inode->pending_locks );
+         list_init( &inode->closed );
+         list_add_head( &device->inode_hash[hash], &inode->entry );
+     }
+@@ -1212,6 +1250,63 @@
+     if (lock->sync) release_object( lock->sync );
+ }
+ 
++static inline int is_sqlite_lock_byte( file_pos_t start )
++{
++    return start >= 0x40000000 && start <= 0x40000200;
++}
++
++static void pending_lock_dump( struct object *obj, int verbose )
++{
++    struct pending_lock *lock = (struct pending_lock *)obj;
++    fprintf( stderr, "Pending lock %s fd=%p proc=%p start=",
++             lock->shared ? "shared" : "excl", lock->fd, lock->process );
++    DUMP_LONG_LONG( lock->start );
++    fprintf( stderr, " end=" );
++    DUMP_LONG_LONG( lock->end );
++    fprintf( stderr, " granted=%d\n", lock->granted );
++}
++
++static struct object *pending_lock_get_sync( struct object *obj )
++{
++    struct pending_lock *lock = (struct pending_lock *)obj;
++    assert( obj->ops == &pending_lock_ops );
++    return grab_object( lock->sync );
++}
++
++static void cancel_pending_lock( struct pending_lock *lock )
++{
++    if (!lock->fd) return;
++
++    list_remove( &lock->fd_entry );
++    list_remove( &lock->inode_entry );
++    list_remove( &lock->proc_entry );
++    lock->fd = NULL;
++    lock->process = NULL;
++    signal_sync( lock->sync );
++    release_object( lock );
++}
++
++static int pending_lock_close_handle( struct object *obj, struct process *process, obj_handle_t handle )
++{
++    struct pending_lock *lock = (struct pending_lock *)obj;
++
++    if (!lock->granted) cancel_pending_lock( lock );
++    return 1;
++}
++
++static void pending_lock_destroy( struct object *obj )
++{
++    struct pending_lock *lock = (struct pending_lock *)obj;
++    assert( obj->ops == &pending_lock_ops );
++    if (lock->fd && !lock->granted)
++    {
++        list_remove( &lock->fd_entry );
++        list_remove( &lock->inode_entry );
++        list_remove( &lock->proc_entry );
++    }
++    if (lock->sync) release_object( lock->sync );
++}
++
+ /* set (or remove) a Unix lock if possible for the given range */
+ static int set_unix_lock( struct fd *fd, file_pos_t start, file_pos_t end, int type )
+ {
+@@ -1285,6 +1380,58 @@
+     return 1;
+ }
+ 
++static inline int lock_conflicts_with_request( struct file_lock *lock, struct fd *fd, int shared,
++                                               file_pos_t start, file_pos_t end )
++{
++    if (!lock_overlaps( lock, start, end )) return 0;
++    if (shared && (lock->shared || lock->fd == fd)) return 0;
++    return 1;
++}
++
++static inline struct file_lock *find_conflicting_lock( struct fd *fd, int shared,
++                                                       file_pos_t start, file_pos_t end )
++{
++    struct file_lock *lock;
++
++    LIST_FOR_EACH_ENTRY( lock, &fd->inode->locks, struct file_lock, inode_entry )
++    {
++        if (lock_conflicts_with_request( lock, fd, shared, start, end )) return lock;
++    }
++    return NULL;
++}
++
++static inline int lock_conflicts( struct fd *fd, int shared, file_pos_t start, file_pos_t end )
++{
++    return !!find_conflicting_lock( fd, shared, start, end );
++}
++
++static int pending_conflicts_with_lock( struct pending_lock *pending, struct file_lock *lock )
++{
++    if (!pending->fd || pending->fd->inode != lock->fd->inode) return 0;
++    return lock_conflicts_with_request( lock, pending->fd, pending->shared, pending->start, pending->end );
++}
++
++static int sqlite_lock_would_deadlock( struct file_lock *conflict )
++{
++    struct pending_lock *pending;
++    struct file_lock *lock;
++
++    if (!is_sqlite_lock_byte( conflict->start )) return 0;
++    if (conflict->thread_id == current->id) return 1;
++
++    LIST_FOR_EACH_ENTRY( pending, &current->process->pending_locks, struct pending_lock, proc_entry )
++    {
++        if (pending->thread_id != conflict->thread_id) continue;
++
++        LIST_FOR_EACH_ENTRY( lock, &current->process->locks, struct file_lock, proc_entry )
++        {
++            if (lock->thread_id != current->id) continue;
++            if (pending_conflicts_with_lock( pending, lock )) return 1;
++        }
++    }
++    return 0;
++}
++
+ /* remove Unix locks for all bytes in the specified area that are no longer locked */
+ static void remove_unix_locks( struct fd *fd, file_pos_t start, file_pos_t end )
+ {
+@@ -1384,17 +1531,20 @@
+ }
+ 
+ /* create a new lock on a fd */
+-static struct file_lock *add_lock( struct fd *fd, int shared, file_pos_t start, file_pos_t end )
++static struct file_lock *add_lock_for_process( struct fd *fd, struct process *process, thread_id_t thread_id,
++                                               int shared, file_pos_t start, file_pos_t end, int pending_grant )
+ {
+     struct file_lock *lock;
+ 
+     if (!(lock = alloc_object( &file_lock_ops ))) return NULL;
+-    lock->sync    = NULL;
+-    lock->shared  = shared;
+-    lock->start   = start;
+-    lock->end     = end;
+-    lock->fd      = fd;
+-    lock->process = current->process;
++    lock->sync          = NULL;
++    lock->shared        = shared;
++    lock->start         = start;
++    lock->end           = end;
++    lock->fd            = fd;
++    lock->process       = process;
++    lock->thread_id     = thread_id;
++    lock->pending_grant = pending_grant;
+ 
+     if (!(lock->sync = create_internal_sync( 1, 0 ))) goto error;
+     /* now try to set a Unix lock */
+@@ -1409,6 +1559,95 @@
+     return NULL;
+ }
+ 
++static struct file_lock *add_lock( struct fd *fd, int shared, file_pos_t start, file_pos_t end )
++{
++    return add_lock_for_process( fd, current->process, current->id, shared, start, end, 0 );
++}
++
++static int consume_pending_grant( struct fd *fd, int shared, file_pos_t start, file_pos_t end )
++{
++    struct file_lock *lock;
++
++    LIST_FOR_EACH_ENTRY( lock, &fd->locks, struct file_lock, fd_entry )
++    {
++        if (!lock->pending_grant) continue;
++        if (lock->process != current->process) continue;
++        if (lock->shared != shared) continue;
++        if (lock->start != start || lock->end != end) continue;
++
++        lock->pending_grant = 0;
++        return 1;
++    }
++    return 0;
++}
++
++static obj_handle_t add_pending_lock( struct fd *fd, int shared, file_pos_t start, file_pos_t end )
++{
++    struct pending_lock *lock;
++    obj_handle_t handle;
++
++    if (!(lock = alloc_object( &pending_lock_ops ))) return 0;
++    lock->sync    = NULL;
++    lock->fd      = fd;
++    lock->shared  = shared;
++    lock->start   = start;
++    lock->end     = end;
++    lock->process = current->process;
++    lock->thread_id = current->id;
++    lock->granted = 0;
++
++    if (!(lock->sync = create_internal_sync( 1, 0 ))) goto error;
++
++    list_add_tail( &fd->pending_locks, &lock->fd_entry );
++    list_add_tail( &fd->inode->pending_locks, &lock->inode_entry );
++    list_add_tail( &lock->process->pending_locks, &lock->proc_entry );
++
++    if ((handle = alloc_handle( current->process, lock, SYNCHRONIZE, 0 ))) return handle;
++
++    cancel_pending_lock( lock );
++    return 0;
++
++error:
++    release_object( lock );
++    return 0;
++}
++
++static int grant_pending_lock( struct pending_lock *pending )
++{
++    if (lock_conflicts( pending->fd, pending->shared, pending->start, pending->end )) return 0;
++    if (!add_lock_for_process( pending->fd, pending->process, pending->thread_id, pending->shared,
++                               pending->start, pending->end, 1 )) return 0;
++
++    pending->granted = 1;
++    list_remove( &pending->fd_entry );
++    list_remove( &pending->inode_entry );
++    list_remove( &pending->proc_entry );
++    pending->fd = NULL;
++    pending->process = NULL;
++    signal_sync( pending->sync );
++    release_object( pending );
++    return 1;
++}
++
++static void grant_pending_locks( struct inode *inode )
++{
++    struct pending_lock *pending, *next;
++    int granted;
++
++    do
++    {
++        granted = 0;
++        LIST_FOR_EACH_ENTRY_SAFE( pending, next, &inode->pending_locks, struct pending_lock, inode_entry )
++        {
++            if (grant_pending_lock( pending ))
++            {
++                granted = 1;
++                break;
++            }
++        }
++    } while (granted);
++}
++
+ /* remove an existing lock */
+ static void remove_lock( struct file_lock *lock, int remove_unix )
+ {
+@@ -1422,6 +1661,7 @@
+     lock->process = NULL;
+     signal_sync( lock->sync );
+     release_object( lock );
++    grant_pending_locks( inode );
+ }
+ 
+ /* remove all locks owned by a given process */
+@@ -1429,6 +1669,12 @@
+ {
+     struct list *ptr;
+ 
++    while ((ptr = list_head( &process->pending_locks )))
++    {
++        struct pending_lock *lock = LIST_ENTRY( ptr, struct pending_lock, proc_entry );
++        cancel_pending_lock( lock );  /* this removes it from the list */
++    }
++
+     while ((ptr = list_head( &process->locks )))
+     {
+         struct file_lock *lock = LIST_ENTRY( ptr, struct file_lock, proc_entry );
+@@ -1436,6 +1682,17 @@
+     }
+ }
+ 
++static void remove_fd_pending_locks( struct fd *fd )
++{
++    struct list *ptr;
++
++    while ((ptr = list_head( &fd->pending_locks )))
++    {
++        struct pending_lock *lock = LIST_ENTRY( ptr, struct pending_lock, fd_entry );
++        cancel_pending_lock( lock );  /* this removes it from the list */
++    }
++}
++
+ /* remove all locks on a given fd */
+ static void remove_fd_locks( struct fd *fd )
+ {
+@@ -1456,7 +1713,7 @@
+ /* returns handle to wait on */
+ obj_handle_t lock_fd( struct fd *fd, file_pos_t start, file_pos_t count, int shared, int wait )
+ {
+-    struct file_lock *lock;
++    struct file_lock *conflict;
+     file_pos_t end = start + count;
+ 
+     if (!fd->inode)  /* not a regular file */
+@@ -1472,19 +1729,27 @@
+         return 0;
+     }
+ 
++    if (consume_pending_grant( fd, shared, start, end )) return 0;
++
+     /* check if another lock on that file overlaps the area */
+-    LIST_FOR_EACH_ENTRY( lock, &fd->inode->locks, struct file_lock, inode_entry )
++    if ((conflict = find_conflicting_lock( fd, shared, start, end )))
+     {
+-        if (!lock_overlaps( lock, start, end )) continue;
+-        if (shared && (lock->shared || lock->fd == fd)) continue;
+-        /* found one */
++        if (is_sqlite_lock_byte( start ) && conflict->thread_id == current->id)
++        {
++            return 0;
++        }
++        if (sqlite_lock_would_deadlock( conflict ))
++        {
++            set_error( STATUS_FILE_LOCK_CONFLICT );
++            return 0;
++        }
+         if (!wait)
+         {
+             set_error( STATUS_FILE_LOCK_CONFLICT );
+             return 0;
+         }
+         set_error( STATUS_PENDING );
+-        return alloc_handle( current->process, lock, SYNCHRONIZE, 0 );
++        return add_pending_lock( fd, shared, start, end );
+     }
+ 
+     /* not found, add it */
+@@ -1543,6 +1808,7 @@
+ 
+     if (fd->map_addr) free_map_addr( fd->map_addr, fd->map_size );
+     if (fd->completion) release_object( fd->completion );
++    remove_fd_pending_locks( fd );
+     remove_fd_locks( fd );
+     list_remove( &fd->inode_entry );
+     if (fd->poll_index != -1) remove_poll_user( fd, fd->poll_index );
+@@ -1692,6 +1958,7 @@
+     init_async_queue( &fd->wait_q );
+     list_init( &fd->inode_entry );
+     list_init( &fd->locks );
++    list_init( &fd->pending_locks );
+ 
+     if (!(fd->sync = create_internal_sync( 1, 1 ))) goto error;
+     if ((fd->poll_index = add_poll_user( fd )) == -1) goto error;
+@@ -1735,6 +2002,7 @@
+     init_async_queue( &fd->wait_q );
+     list_init( &fd->inode_entry );
+     list_init( &fd->locks );
++    list_init( &fd->pending_locks );
+ 
+     if (!(fd->sync = create_internal_sync( 1, 1 )))
+     {
+--- a/server/process.c
++++ b/server/process.c
+@@ -646,6 +646,7 @@
+     list_init( &process->kernel_object );
+     list_init( &process->thread_list );
+     list_init( &process->locks );
++    list_init( &process->pending_locks );
+     list_init( &process->asyncs );
+     list_init( &process->classes );
+     list_init( &process->views );
+--- a/server/process.h
++++ b/server/process.h
+@@ -72,6 +72,7 @@
+     struct list          job_entry;       /* list entry for job object */
+     struct list          asyncs;          /* list of async object owned by the process */
+     struct list          locks;           /* list of file locks owned by the process */
++    struct list          pending_locks;   /* list of pending file locks owned by the process */
+     struct list          classes;         /* window classes owned by the process */
+     struct console      *console;         /* console input */
+     enum startup_state   startup_state;   /* startup state */

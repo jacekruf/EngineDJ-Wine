@@ -1,0 +1,108 @@
+diff --git a/dlls/mountmgr.sys/device.c b/dlls/mountmgr.sys/device.c
+--- a/dlls/mountmgr.sys/device.c
++++ b/dlls/mountmgr.sys/device.c
+@@ -1262,12 +1262,26 @@ NTSTATUS add_dos_device( int letter, const char *udi, const char *device,
+
+     if (letter == -1)  /* auto-assign a letter */
+     {
+-        struct add_drive_params params = { unix_device, type, &letter };
++        int pre_existing = 0;
++        struct add_drive_params params = { unix_device, type, &letter, &pre_existing };
+         if ((status = MOUNTMGR_CALL( add_drive, &params ))) goto done;
+
+         LIST_FOR_EACH_ENTRY_SAFE( drive, next, &drives_list, struct dos_drive, entry )
+         {
+             if (drive->volume->udi && !strcmp( udi, drive->volume->udi )) goto found;
+-            if (drive->drive == letter) delete_dos_device( drive );
++            if (drive->drive == letter)
++            {
++                /* add_drive found an existing x:: symlink we placed manually (e.g. a::
++                 * for a removable SD card).  Preserve the drive that was created from
++                 * that symlink at startup - it has the correct device type (DEVICE_FLOPPY
++                 * for a:/b:) and we must not replace it with DEVICE_UNKNOWN. */
++                if (pre_existing)
++                {
++                    if (udi && !drive->volume->udi) set_volume_udi( drive->volume, udi );
++                    if (udi) notify = drive->drive;
++                    goto done;
++                }
++                delete_dos_device( drive );
++            }
+         }
+     }
+     else  /* simply reset the device symlink */
+diff --git a/dlls/mountmgr.sys/dbus.c b/dlls/mountmgr.sys/dbus.c
+--- a/dlls/mountmgr.sys/dbus.c
++++ b/dlls/mountmgr.sys/dbus.c
+@@ -269,7 +269,8 @@ static void udisks_new_device( const char *udi )
+
+     if (device)
+     {
+-        if (removable) queue_device_op( ADD_DOS_DEVICE, udi, device, mount_point, drive_type, guid_ptr, NULL, label, NULL );
++        if (removable && drive_type != DEVICE_UNKNOWN)
++            queue_device_op( ADD_DOS_DEVICE, udi, device, mount_point, drive_type, guid_ptr, NULL, label, NULL );
+         else if (guid_ptr) queue_device_op( ADD_VOLUME, udi, device, mount_point, DEVICE_HARDDISK_VOL, guid_ptr, NULL, label, NULL );
+     }
+
+@@ -440,7 +441,8 @@ static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMess
+     }
+     if (device)
+     {
+-        if (removable) queue_device_op( ADD_DOS_DEVICE, udi, device, mount_point, drive_type, guid_ptr, id, label, NULL );
++        if (removable && drive_type != DEVICE_UNKNOWN)
++            queue_device_op( ADD_DOS_DEVICE, udi, device, mount_point, drive_type, guid_ptr, id, label, NULL );
+         else if (guid_ptr) queue_device_op( ADD_VOLUME, udi, device, mount_point, DEVICE_HARDDISK_VOL, guid_ptr, id, label, NULL );
+     }
+ }
+diff --git a/dlls/mountmgr.sys/unixlib.c b/dlls/mountmgr.sys/unixlib.c
+--- a/dlls/mountmgr.sys/unixlib.c
++++ b/dlls/mountmgr.sys/unixlib.c
+@@ -217,6 +217,24 @@ static NTSTATUS add_drive( void *args )
+
+     memset( in_use, 0, sizeof(in_use) );
+
++    /* Pre-scan all 26 letters for an existing x:: symlink that already points
++     * to this device.  The assignment loop below starts at c: for hard drives,
++     * so a manually placed a:: (e.g. for a removable SD card) would otherwise
++     * be missed and a duplicate d: created.  Signal pre_existing so the caller
++     * can preserve the drive entry that was created from this symlink at startup
++     * rather than deleting and recreating it with a worse device type. */
++    for (drive = 0; drive < 26; drive++)
++    {
++        *p = 'a' + drive;
++        if (stat( path, &drive_st ) == -1) continue;
++        if (!is_valid_device( &drive_st )) continue;
++        if (dev_st.st_rdev == drive_st.st_rdev)
++        {
++            if (params->pre_existing) *params->pre_existing = 1;
++            goto done;
++        }
++    }
++
+     switch (params->type)
+     {
+     case DEVICE_FLOPPY:
+@@ -267,7 +285,11 @@ static NTSTATUS add_drive( void *args )
+             /* try to use the one we found */
+             drive = avail;
+             *p = 'a' + drive;
+-            if (symlink( params->device, path ) != -1) goto done;
++            if (symlink( params->device, path ) != -1)
++            {
++                if (params->pre_existing) *params->pre_existing = 0;
++                goto done;
++            }
+             /* failed, retry the search */
+         }
+     }
+diff --git a/dlls/mountmgr.sys/unixlib.h b/dlls/mountmgr.sys/unixlib.h
+--- a/dlls/mountmgr.sys/unixlib.h
++++ b/dlls/mountmgr.sys/unixlib.h
+@@ -63,6 +63,7 @@ struct add_drive_params
+     const char *device;
+     enum device_type type;
+     int *letter;
++    int *pre_existing;  /* set to 1 if an existing x:: symlink was found, 0 if a new one was created */
+ };
+
+ struct size_info
