@@ -51,6 +51,33 @@ All six patches applied successfully.
 
 The patches are maintained in the project's `patches/` directory.
 
+### Applying the Patches
+
+After extracting the Wine 11.23 source archive, open a terminal and change to the Wine source directory:
+
+```bash
+cd ~/wine-enginedj-build/wine-11.23
+```
+
+Set the path to the project's patches directory:
+
+```bash
+PATCH_DIR="$HOME/Github-EngineX-Stem/EngineDJ-Wine/patches"
+```
+
+Apply the six patches in the specified order:
+
+```bash
+patch -p1 < "$PATCH_DIR/0001-exfat-filesystem-support.patch"
+patch -p1 < "$PATCH_DIR/0002-audio-device-deterministic-guids-and-topology.patch"
+patch -p1 < "$PATCH_DIR/0003-wineserver-fifo-lock-queue.patch"
+patch -p1 < "$PATCH_DIR/0004-mountmgr-prevent-duplicate-drive-letter-fixed.patch"
+patch -p1 < "$PATCH_DIR/0005-wineserver-clamp-short-send-timeouts.patch"
+patch -p1 < "$PATCH_DIR/0006-explorer-honor-select-argument.patch"
+```
+
+Each command should report the files being patched. Check that no patch failures or rejected hunks are reported before continuing with the build.
+
 ## Build Configuration
 
 From the Wine source directory, configure the build using:
